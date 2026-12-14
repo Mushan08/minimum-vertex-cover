@@ -1,131 +1,128 @@
 import os
 import sys
 
+BITS = [(1 << i, i) for i in range(40)]
 
-def bipartite_cover(adj, verts):
+
+def bipartite_cover(adj, verts, n):
     # If the component is bipartite, return its minimum vertex cover size
     # (Koenig: maximum matching size); otherwise return None.
-    color = {}
-    order = []
+    color = [-1] * n
+    left = []
     m = verts
     while m:
         b = m & -m
         m ^= b
         s = b.bit_length() - 1
-        if s in color:
+        if color[s] >= 0:
             continue
         color[s] = 0
         stack = [s]
         while stack:
             v = stack.pop()
-            order.append(v)
+            if color[v] == 0:
+                left.append(v)
             nb = adj[v] & verts
+            cv = color[v] ^ 1
             while nb:
                 ub = nb & -nb
                 u = ub.bit_length() - 1
                 nb ^= ub
-                if u in color:
-                    if color[u] == color[v]:
+                cu = color[u]
+                if cu >= 0:
+                    if cu == color[v]:
                         return None
                 else:
-                    color[u] = color[v] ^ 1
+                    color[u] = cv
                     stack.append(u)
-    match_r = {}
+    match_r = [-1] * n
+    seen = [0] * n
+    stamp = 0
 
-    def try_khun(v, seen):
+    def try_khun(v):
         nb = adj[v] & verts
         while nb:
             ub = nb & -nb
             u = ub.bit_length() - 1
             nb ^= ub
-            if u in seen:
+            if seen[u] == stamp:
                 continue
-            seen.add(u)
-            if u not in match_r or try_khun(match_r[u], seen):
+            seen[u] = stamp
+            w = match_r[u]
+            if w < 0 or try_khun(w):
                 match_r[u] = v
                 return True
         return False
 
     size = 0
-    for v in order:
-        if color[v] == 0 and try_khun(v, set()):
+    cap = min(len(left), verts.bit_count() - len(left))
+    for v in left:
+        stamp += 1
+        if try_khun(v):
             size += 1
+            if size == cap:
+                break
     return size
 
 
 def max_clique(adj, verts):
-    # BBMC maximum clique (bitset MCS) on `adj` restricted to `verts`.
-    idx = []
-    m = verts
-    while m:
-        b = m & -m
-        idx.append(b.bit_length() - 1)
-        m ^= b
-    n = len(idx)
-    if n == 0:
+    # Maximum clique of `adj` restricted to `verts`: degeneracy-ordered
+    # initial expansion over a bitset MCS search, no relabelling.
+    BL = int.bit_length
+    vs = [v for b, v in BITS if verts & b]
+    k = len(vs)
+    if k == 0:
         return 0
-    pos = [0] * (max(idx) + 1)
-    for i, v in enumerate(idx):
-        pos[v] = i
-    g = [0] * n
-    for i, v in enumerate(idx):
-        nb = adj[v] & verts
-        mask = 0
-        while nb:
-            b = nb & -nb
-            mask |= 1 << pos[b.bit_length() - 1]
-            nb ^= b
-        g[i] = mask
-    # Degeneracy ordering, then relabel.
-    deg = [g[i].bit_count() for i in range(n)]
-    alive = (1 << n) - 1
+    # Degeneracy ordering with degree buckets.
+    deg = [0] * 40
+    buckets = [0] * 40
+    for v in vs:
+        d = (adj[v] & verts).bit_count()
+        deg[v] = d
+        buckets[d] |= 1 << v
+    alive = verts
     order = []
-    for _ in range(n):
-        bv = -1
-        bd = 99
-        m = alive
-        while m:
-            b = m & -m
-            v = b.bit_length() - 1
-            if deg[v] < bd:
-                bd = deg[v]
-                bv = v
-            m ^= b
+    cur = 0
+    for _ in range(k):
+        while not buckets[cur]:
+            cur += 1
+        b = buckets[cur] & -buckets[cur]
+        bv = BL(b) - 1
+        buckets[cur] &= ~b
         order.append(bv)
-        alive &= ~(1 << bv)
-        nb = g[bv] & alive
+        alive &= ~b
+        nb = adj[bv] & alive
         while nb:
-            b = nb & -nb
-            deg[b.bit_length() - 1] -= 1
-            nb ^= b
-    remap = [0] * n
-    for new, old in enumerate(order):
-        remap[old] = new
-    g2 = [0] * n
-    for i in range(n):
-        nb = g[order[i]]
-        mask = 0
-        while nb:
-            b = nb & -nb
-            mask |= 1 << remap[b.bit_length() - 1]
-            nb ^= b
-        g2[i] = mask
-    g = g2
-
-    # Lower bound: greedy cliques from several starts.
+            ub = nb & -nb
+            u = BL(ub) - 1
+            nb ^= ub
+            d = deg[u]
+            buckets[d] &= ~ub
+            deg[u] = d - 1
+            buckets[d - 1] |= ub
+            if d - 1 < cur:
+                cur = d - 1
+    # Lower bound: greedy cliques from the core vertices backwards.
     best = 0
-    full = (1 << n) - 1
-    for start in range(n):
-        cand = full & g[start]
+    for v in reversed(order):
+        if (adj[v] & verts).bit_count() + 1 <= best:
+            continue
+        cand = adj[v] & verts
         c = 1
         while cand:
             b = cand & -cand
             c += 1
-            cand &= g[b.bit_length() - 1]
+            cand &= adj[BL(b) - 1]
         if c > best:
             best = c
+            if best == k:
+                return best
 
-    def color_classes(P):
+    def expand(P, depth, adj=adj, BL=BL):
+        nonlocal best
+        if depth + P.bit_count() <= best:
+            return
+        # Greedy colouring of P into bitset classes.
         classes = []
         p = P
         while p:
@@ -135,14 +132,9 @@ def max_clique(adj, verts):
                 b = avail & -avail
                 cls |= b
                 p &= ~b
-                avail &= ~g[b.bit_length() - 1]
+                avail &= ~adj[BL(b) - 1]
                 avail &= ~b
             classes.append(cls)
-        return classes
-
-    def expand(P, depth):
-        nonlocal best
-        classes = color_classes(P)
         for ci in range(len(classes) - 1, -1, -1):
             if depth + ci + 1 <= best:
                 return
@@ -150,8 +142,7 @@ def max_clique(adj, verts):
             while cls:
                 b = cls & -cls
                 cls ^= b
-                v = b.bit_length() - 1
-                newP = P & g[v]
+                newP = P & adj[BL(b) - 1]
                 if newP:
                     expand(newP, depth + 1)
                 elif depth + 1 > best:
@@ -160,7 +151,33 @@ def max_clique(adj, verts):
                 if depth + ci + 1 <= best:
                     return
 
-    expand(full, 0)
+    # Root colouring bound: if it meets the lower bound, done.
+    classes = 0
+    p = verts
+    while p:
+        classes += 1
+        avail = p
+        while avail:
+            b = avail & -avail
+            p &= ~b
+            avail &= ~adj[BL(b) - 1]
+            avail &= ~b
+    if classes <= best:
+        return best
+    # Initial expansion from the core backwards: cliques through
+    # order[i] use vertices removed after it.
+    later = 0
+    for i in range(k - 1, -1, -1):
+        if k - i <= best:
+            later |= 1 << order[i]
+            continue
+        v = order[i]
+        P = adj[v] & later
+        if P and P.bit_count() + 1 > best:
+            expand(P, 1)
+        elif best < 1:
+            best = 1
+        later |= 1 << v
     return best
 
 
@@ -168,9 +185,9 @@ def solve_graph(n, adj):
     if n == 0:
         return 0
     # Solve each connected component apart: bipartite components by
-    # Koenig's theorem, the rest as n - (maximum clique of the complement).
+    # Koenig's theorem, the rest as k - (maximum clique of the complement).
     full = (1 << n) - 1
-    comp_adj = [full & ~adj[v] & ~(1 << v) for v in range(n)]
+    comp_adj = None
     seen = 0
     total = 0
     for s in range(n):
@@ -187,10 +204,12 @@ def solve_graph(n, adj):
             comp |= b
             frontier |= adj[b.bit_length() - 1] & ~comp
         seen |= comp
-        bc = bipartite_cover(adj, comp)
+        bc = bipartite_cover(adj, comp, n)
         if bc is not None:
             total += bc
         else:
+            if comp_adj is None:
+                comp_adj = [full & ~adj[v] & ~(1 << v) for v in range(n)]
             total += comp.bit_count() - max_clique(comp_adj, comp)
     return total
 
@@ -201,16 +220,21 @@ def main():
     name = os.listdir(in_dir)[0]
     with open(os.path.join(in_dir, name), "rb") as f:
         data = f.read()
-    it = iter(map(int, data.split()))
-    t = next(it, 0)
+    nums = list(map(int, data.split()))
+    if not nums:
+        return
+    t = nums[0]
+    p = 1
     out = []
     for _ in range(t):
-        n = next(it)
-        m = next(it)
+        n = nums[p]
+        m = nums[p + 1]
+        p += 2
         adj = [0] * n
         for _ in range(m):
-            u = next(it)
-            v = next(it)
+            u = nums[p]
+            v = nums[p + 1]
+            p += 2
             adj[u] |= 1 << v
             adj[v] |= 1 << u
         out.append(str(solve_graph(n, adj)))
